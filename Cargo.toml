@@ -4,17 +4,19 @@ version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 description = "First-contact release and outcome coordination"
-repository = "https://github.com/corbet-foss/cwvs"
+repository = "https://git.corbet.ch/corbet-foss/cwvs.git"
 publish = false
 
 [dependencies]
-ckmg = { git = "https://github.com/corbet-foss/ckmg", branch = "main" }
-cwst = { git = "https://github.com/corbet-foss/cwst", branch = "main" }
-cwlt = { git = "https://github.com/corbet-foss/cwlt", branch = "main" }
-ctcs = { git = "https://github.com/corbet-foss/ctcs", branch = "main" }
-cthr = { git = "https://github.com/corbet-foss/cthr", branch = "main" }
-cdlv = { git = "https://github.com/corbet-foss/cdlv", branch = "main" }
+ckmg = { git = "https://git.corbet.ch/corbet-foss/ckmg.git", branch = "v01" }
+cwst = { git = "https://git.corbet.ch/corbet-foss/cwst.git", branch = "v01" }
+cwlt = { git = "https://git.corbet.ch/corbet-foss/cwlt.git", branch = "v01", features = ["schema"] }
+ctcs = { git = "https://git.corbet.ch/corbet-foss/ctcs.git", branch = "v01" }
+cthr = { git = "https://git.corbet.ch/corbet-foss/cthr.git", branch = "v01" }
+cdlv = { git = "https://git.corbet.ch/corbet-foss/cdlv.git", branch = "v01" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 schemars = "1"
 
 [dev-dependencies]

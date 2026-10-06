@@ -1,1 +1,451 @@
-//! First-contact coordination. Accepted proof capabilities are required.
+//! Durable first-contact reservation transcripts on the member device.
+//!
+//! Both concrete Wallet proofs must match the previously checkpointed offer.
+//! This journal records real reservation and settled-outcome evidence. It does
+//! not grant content release or update Contacts: those still require the shared
+//! Wallet/Contacts/Threads/Delivery checkpoint. ReservationsAccepted is not Answer.
+pub use cwlt::wave::WaveOutcome;
+use cwlt::wave::{VerifiedWaveOutcome, VerifiedWaveReservation, WaveContext};
+use cwst::{Change, Store, backend::Backend};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const OWNER: &str = "cwvs";
+const KEY: &[u8] = b"reservations.v1";
+pub const MAX_RESERVATIONS: usize = 128;
+pub const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum Error {
+    Encoding,
+    Limit,
+    Scope,
+    Transcript,
+    Replay,
+    Expired,
+    Clock,
+    State,
+    Conflict,
+    Storage,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Committed evidence progress only; no variant alone permits MLS content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum State {
+    Prepared,
+    ReservationsAccepted,
+    OutcomeRecorded,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReservationView {
+    pub nonce: [u8; 32],
+    pub opened_at: u64,
+    pub expires_at: u64,
+    pub state: State,
+    pub outcomes: Vec<WaveOutcome>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedOutcome {
+    kind: WaveOutcome,
+    role: u8,
+    receipt_digest: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    sender: WaveContext,
+    recipient: WaveContext,
+    state: State,
+    #[serde(default)]
+    outcomes: [Option<RecordedOutcome>; 2],
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u8,
+    community: String,
+    member: [u8; 32],
+    observed_at: u64,
+    entries: Vec<Entry>,
+}
+
+/// The member digest is accounting's SHA-256 of the canonical CPSD pseudonym.
+/// The trusted runtime supplies that identity; this is not a membership proof.
+pub struct Waves {
+    journal: Journal,
+    expected: u64,
+    base: Option<Vec<u8>>,
+}
+
+/// No candidate, context or checkpoint accessor can grant first-content release.
+pub struct Candidate {
+    waves: Waves,
+    changed: usize,
+}
+
+impl Waves {
+    pub fn load<B: Backend>(community: &str, member: [u8; 32], store: &Store<B>) -> Result<Self> {
+        if !store.is_scope(community) || member == [0; 32] {
+            return Err(Error::Scope);
+        }
+        let base = store
+            .read(OWNER, KEY)
+            .map_err(|_| Error::Storage)?
+            .map(<[u8]>::to_vec);
+        if base
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > MAX_JOURNAL_BYTES)
+        {
+            return Err(Error::Limit);
+        }
+        let journal = match &base {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?,
+            None => Journal {
+                version: 1,
+                community: community.into(),
+                member,
+                observed_at: 0,
+                entries: vec![],
+            },
+        };
+        if journal.version != 1 || journal.community != community || journal.member != member {
+            return Err(Error::Scope);
+        }
+        validate(&journal)?;
+        Ok(Self {
+            journal,
+            expected: store.version().map_err(|_| Error::Storage)?,
+            base,
+        })
+    }
+
+    pub fn reservations(&self) -> Vec<ReservationView> {
+        self.journal
+            .entries
+            .iter()
+            .map(|entry| ReservationView {
+                nonce: entry.sender.nonce,
+                opened_at: entry.sender.opened_at,
+                expires_at: entry.sender.expires_at,
+                state: entry.state,
+                outcomes: entry
+                    .outcomes
+                    .iter()
+                    .flatten()
+                    .map(|outcome| outcome.kind)
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Exact public proof contexts retained across restart. They are requests,
+    /// never verified capabilities; private account openings remain in Wallet.
+    pub fn offer(&self, nonce: &[u8; 32]) -> Option<(&WaveContext, &WaveContext)> {
+        self.journal
+            .entries
+            .iter()
+            .find(|entry| &entry.sender.nonce == nonce)
+            .map(|entry| (&entry.sender, &entry.recipient))
+    }
+
+    /// Persist independently selected exact contexts before requesting proofs.
+    /// A retry must reload this offer, retaining its original nonce and deadlines.
+    pub fn prepare_offer(
+        self,
+        sender: WaveContext,
+        recipient: WaveContext,
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Candidate> {
+        let mut waves = self;
+        pair(&waves.journal, &sender, &recipient)?;
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        active(&sender, now, waves.journal.observed_at)?;
+        if waves.journal.entries.len() >= MAX_RESERVATIONS {
+            return Err(Error::Limit);
+        }
+        for prior in &waves.journal.entries {
+            if overlaps(prior, &sender, &recipient) {
+                return Err(Error::Replay);
+            }
+        }
+        let changed = waves.journal.entries.len();
+        waves.journal.entries.push(Entry {
+            sender,
+            recipient,
+            state: State::Prepared,
+            outcomes: [None, None],
+        });
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+
+    /// Consume both real extension proofs. Caller JSON or signed acceptances
+    /// cannot construct either parameter; Wallet owns their verification.
+    pub fn accept_reservations(
+        self,
+        sender: VerifiedWaveReservation,
+        recipient: VerifiedWaveReservation,
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Candidate> {
+        let mut waves = self;
+        let s = sender.context();
+        let r = recipient.context();
+        pair(&waves.journal, s, r)?;
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        active(s, now, waves.journal.observed_at)?;
+        let changed = waves
+            .journal
+            .entries
+            .iter()
+            .position(|entry| entry.sender.nonce == s.nonce)
+            .ok_or(Error::State)?;
+        let entry = &mut waves.journal.entries[changed];
+        if entry.sender != *s || entry.recipient != *r {
+            return Err(Error::Transcript);
+        }
+        if entry.state != State::Prepared {
+            return Err(Error::Replay);
+        }
+        entry.state = State::ReservationsAccepted;
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+
+    /// Consume the actual Wallet proof of a settled outcome for the retained
+    /// transcript. This records evidence only; no Contacts or MLS output exists.
+    /// Answer requires this member's settled slot, including its original receipt
+    /// and sender acknowledgement verified by Wallet. Close is recipient-only;
+    /// Silence is only the sender's fixed-deadline refund, never a recipient act.
+    pub fn record_outcome(
+        self,
+        proof: VerifiedWaveOutcome,
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Candidate> {
+        let mut waves = self;
+        let context = proof.context();
+        let changed = waves
+            .journal
+            .entries
+            .iter()
+            .position(|entry| entry.sender.nonce == context.nonce)
+            .ok_or(Error::State)?;
+        let entry = &mut waves.journal.entries[changed];
+        let expected = match context.role {
+            0 => &entry.sender,
+            1 => &entry.recipient,
+            _ => return Err(Error::Transcript),
+        };
+        if context != expected {
+            return Err(Error::Transcript);
+        }
+        if entry.outcomes[usize::from(context.role)].is_some() {
+            return Err(Error::Replay);
+        }
+        if entry
+            .outcomes
+            .iter()
+            .flatten()
+            .any(|prior| prior.kind == WaveOutcome::Answer)
+        {
+            return Err(Error::State);
+        }
+        if proof.outcome() == WaveOutcome::Answer
+            && (entry.state != State::ReservationsAccepted || context.owner != waves.journal.member)
+        {
+            return Err(Error::State);
+        }
+        let outcome = RecordedOutcome {
+            kind: proof.outcome(),
+            role: context.role,
+            receipt_digest: *proof.receipt_digest(),
+        };
+        validate_outcome(&outcome)?;
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        outcome_time(&entry.sender, &outcome, now, waves.journal.observed_at)?;
+        entry.outcomes[usize::from(context.role)] = Some(outcome);
+        entry.state = State::OutcomeRecorded;
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+}
+
+impl Candidate {
+    /// Atomically checkpoint evidence progress; no message output exists.
+    /// Unknown writes must reopen the same Store, not regenerate an offer.
+    pub async fn commit<B: Backend>(
+        self,
+        store: &mut Store<B>,
+        operation: [u8; 32],
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Waves> {
+        let mut waves = self.waves;
+        if !store.is_scope(&waves.journal.community) {
+            return Err(Error::Scope);
+        }
+        if store.read(OWNER, KEY).map_err(|_| Error::Storage)? != waves.base.as_deref() {
+            return Err(Error::Conflict);
+        }
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        let entry = &waves.journal.entries[self.changed];
+        if entry.state == State::OutcomeRecorded {
+            for outcome in entry.outcomes.iter().flatten() {
+                outcome_time(&entry.sender, outcome, now, waves.journal.observed_at)?;
+            }
+        } else {
+            active(&entry.sender, now, waves.journal.observed_at)?;
+        }
+        waves.journal.observed_at = now;
+        let bytes = serde_json::to_vec(&waves.journal).map_err(|_| Error::Encoding)?;
+        if bytes.len() > MAX_JOURNAL_BYTES {
+            return Err(Error::Limit);
+        }
+        waves.expected = store
+            .commit(
+                waves.expected,
+                operation,
+                &[Change::Put {
+                    owner: OWNER,
+                    key: KEY,
+                    value: &bytes,
+                }],
+                &[],
+            )
+            .await
+            .map_err(|_| Error::Storage)?;
+        waves.base = Some(bytes);
+        Ok(waves)
+    }
+}
+
+fn active(context: &WaveContext, now: u64, observed_at: u64) -> Result<()> {
+    if now < observed_at {
+        return Err(Error::Clock);
+    }
+    if now < context.opened_at || now >= context.expires_at {
+        return Err(Error::Expired);
+    }
+    Ok(())
+}
+
+fn pair(journal: &Journal, sender: &WaveContext, recipient: &WaveContext) -> Result<()> {
+    let community: [u8; 32] = Sha256::digest(journal.community.as_bytes()).into();
+    if sender.community != community
+        || recipient.community != community
+        || (journal.member != sender.owner && journal.member != recipient.owner)
+    {
+        return Err(Error::Scope);
+    }
+    if sender.role != 0
+        || recipient.role != 1
+        || sender.owner == sender.peer
+        || sender.owner != recipient.peer
+        || recipient.owner != sender.peer
+        || sender.owner_authority != recipient.peer_authority
+        || sender.peer_authority != recipient.owner_authority
+        || sender.nonce != recipient.nonce
+        || sender.group != recipient.group
+        || sender.contact_policy != recipient.contact_policy
+        || sender.history != recipient.history
+        || sender.opened_at != recipient.opened_at
+        || sender.expires_at != recipient.expires_at
+        || sender.nonce == [0; 32]
+        || sender.challenge == [0; 32]
+        || recipient.challenge == [0; 32]
+        || sender.opened_at == 0
+        || sender.expires_at <= sender.opened_at
+    {
+        return Err(Error::Transcript);
+    }
+    Ok(())
+}
+
+fn overlaps(prior: &Entry, sender: &WaveContext, recipient: &WaveContext) -> bool {
+    prior.sender.nonce == sender.nonce
+        || [sender.challenge, recipient.challenge]
+            .iter()
+            .any(|challenge| {
+                *challenge == prior.sender.challenge || *challenge == prior.recipient.challenge
+            })
+}
+
+fn validate(journal: &Journal) -> Result<()> {
+    if journal.entries.len() > MAX_RESERVATIONS {
+        return Err(Error::Limit);
+    }
+    for (index, entry) in journal.entries.iter().enumerate() {
+        pair(journal, &entry.sender, &entry.recipient)?;
+        if journal.observed_at < entry.sender.opened_at {
+            return Err(Error::Encoding);
+        }
+        let outcomes: Vec<_> = entry.outcomes.iter().flatten().collect();
+        if outcomes.is_empty() == (entry.state == State::OutcomeRecorded)
+            || (outcomes.len() > 1 && outcomes.iter().any(|o| o.kind == WaveOutcome::Answer))
+        {
+            return Err(Error::Encoding);
+        }
+        for (role, outcome) in entry.outcomes.iter().enumerate() {
+            if let Some(outcome) = outcome {
+                validate_outcome(outcome)?;
+                if usize::from(outcome.role) != role {
+                    return Err(Error::Transcript);
+                }
+                let owner = if role == 0 {
+                    entry.sender.owner
+                } else {
+                    entry.recipient.owner
+                };
+                if outcome.kind == WaveOutcome::Answer && owner != journal.member {
+                    return Err(Error::Scope);
+                }
+                outcome_time(
+                    &entry.sender,
+                    outcome,
+                    journal.observed_at,
+                    journal.observed_at,
+                )?;
+            }
+        }
+        if journal.entries[..index]
+            .iter()
+            .any(|prior| overlaps(prior, &entry.sender, &entry.recipient))
+        {
+            return Err(Error::Replay);
+        }
+    }
+    Ok(())
+}
+
+fn validate_outcome(outcome: &RecordedOutcome) -> Result<()> {
+    let valid = match outcome.kind {
+        WaveOutcome::Answer => outcome.role <= 1 && outcome.receipt_digest != [0; 32],
+        WaveOutcome::Close => outcome.role == 1 && outcome.receipt_digest != [0; 32],
+        WaveOutcome::Silence => outcome.role == 0 && outcome.receipt_digest == [0; 32],
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Transcript)
+    }
+}
+
+fn outcome_time(
+    context: &WaveContext,
+    outcome: &RecordedOutcome,
+    now: u64,
+    floor: u64,
+) -> Result<()> {
+    if now < floor {
+        return Err(Error::Clock);
+    }
+    if now < context.opened_at || (outcome.kind == WaveOutcome::Silence && now < context.expires_at)
+    {
+        return Err(Error::Expired);
+    }
+    // Wallet has verified the original accepted-at time. A delayed valid Answer
+    // or Close can be recorded after expiry; it never renews the offer deadline.
+    Ok(())
+}
