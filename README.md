@@ -9,9 +9,9 @@ content only after both actual extension reservations and a shared durable
 checkpoint, and retain Answer/Close/silence obligations through uncertain writes.
 Delivery ACK never means Answer. Group-origin first contact also costs a Wave.
 
-The reviewed MVP uses introduction balance. Public records and punishment are
-OFF; their future formats remain reserved. Record currentness and punishment
-proofs must not gate ordinary MVP Waves.
+The MVP and alpha use introduction balance, punishment and the public record
+(Julian 2026-10-02 and 2026-10-11). Punishment and record-currentness evidence
+are still missing owner interfaces; see the Waves proposal.
 
 ## Current candidate
 
