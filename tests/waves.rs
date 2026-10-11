@@ -220,3 +220,56 @@ fn malformed_owned_checkpoint_never_becomes_an_empty_journal() {
         assert!(store.load_pending().unwrap().is_empty());
     });
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn staged_journal_shares_one_transaction_with_a_companion_owner() {
+    block_on(async {
+        let prf = ckmg::passkey::PrfOutput::from_bytes(&[12; 32]).unwrap();
+        let cipher = ckmg::passkey::store_cipher(&prf, "alpha").unwrap();
+        let mut store = Store::create(Memory::new(), &cipher, "alpha")
+            .await
+            .unwrap();
+        let (s, r) = contexts();
+        let mut time = Time(110);
+        let staged = Waves::load("alpha", s.owner, &store)
+            .unwrap()
+            .prepare_offer(s.clone(), r.clone(), &mut time)
+            .unwrap()
+            .stage(&store, &mut time)
+            .unwrap();
+        // Staging writes nothing; a dropped Staged publishes nothing.
+        assert!(
+            Waves::load("alpha", s.owner, &store)
+                .unwrap()
+                .reservations()
+                .is_empty()
+        );
+        let version = store
+            .commit(
+                staged.expected(),
+                [30; 32],
+                &[
+                    staged.change(),
+                    Change::Put {
+                        owner: "companion",
+                        key: b"k",
+                        value: b"v",
+                    },
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+        let waves = staged.finish(version);
+        assert_eq!(waves.reservations()[0].state, State::Prepared);
+        assert_eq!(store.read("companion", b"k").unwrap(), Some(&b"v"[..]));
+        let reloaded = Waves::load("alpha", s.owner, &store).unwrap();
+        assert_eq!(reloaded.offer(&s.nonce), Some((&s, &r)));
+        // The returned handle is fenced at the new version.
+        let next = waves
+            .prepare_offer(s.clone(), r.clone(), &mut time)
+            .map(|_| ());
+        assert_eq!(next, Err(Error::Replay));
+    });
+}

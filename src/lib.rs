@@ -281,6 +281,23 @@ impl Candidate {
         operation: [u8; 32],
         clock: &mut impl ckmg::Clock,
     ) -> Result<Waves> {
+        let staged = self.stage(store, clock)?;
+        let version = store
+            .commit(staged.expected, operation, &[staged.change()], &[])
+            .await
+            .map_err(|_| Error::Storage)?;
+        Ok(staged.finish(version))
+    }
+
+    /// Run every check `commit` runs and serialize the journal, without writing.
+    /// The caller commits `Staged::change` together with companion owners'
+    /// changes in ONE Store transaction at `Staged::expected`, then calls
+    /// `Staged::finish` with the version that transaction returned.
+    pub fn stage<B: Backend>(
+        self,
+        store: &Store<B>,
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Staged> {
         let mut waves = self.waves;
         if !store.is_scope(&waves.journal.community) {
             return Err(Error::Scope);
@@ -302,21 +319,42 @@ impl Candidate {
         if bytes.len() > MAX_JOURNAL_BYTES {
             return Err(Error::Limit);
         }
-        waves.expected = store
-            .commit(
-                waves.expected,
-                operation,
-                &[Change::Put {
-                    owner: OWNER,
-                    key: KEY,
-                    value: &bytes,
-                }],
-                &[],
-            )
-            .await
-            .map_err(|_| Error::Storage)?;
-        waves.base = Some(bytes);
-        Ok(waves)
+        let expected = waves.expected;
+        Ok(Staged {
+            waves,
+            bytes,
+            expected,
+        })
+    }
+}
+
+/// A fully checked journal change that has not been written. Dropping it
+/// publishes nothing.
+pub struct Staged {
+    waves: Waves,
+    bytes: Vec<u8>,
+    expected: u64,
+}
+
+impl Staged {
+    /// The Store version the shared transaction must be fenced at.
+    pub fn expected(&self) -> u64 {
+        self.expected
+    }
+    /// This owner's change for the shared transaction.
+    pub fn change(&self) -> Change<'_> {
+        Change::Put {
+            owner: OWNER,
+            key: KEY,
+            value: &self.bytes,
+        }
+    }
+    /// Adopt the version returned by the shared transaction that included `change`.
+    pub fn finish(self, version: u64) -> Waves {
+        let mut waves = self.waves;
+        waves.expected = version;
+        waves.base = Some(self.bytes);
+        waves
     }
 }
 
