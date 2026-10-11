@@ -4,8 +4,7 @@
 //! This journal records real reservation and settled-outcome evidence. It does
 //! not grant content release or update Contacts: those still require the shared
 //! Wallet/Contacts/Threads/Delivery checkpoint. ReservationsAccepted is not Answer.
-pub use cwlt::wave::WaveOutcome;
-use cwlt::wave::{VerifiedWaveOutcome, VerifiedWaveReservation, WaveContext};
+pub use cwlt::wave::{VerifiedWaveOutcome, VerifiedWaveReservation, WaveContext, WaveOutcome};
 use cwst::{Change, Store, backend::Backend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
