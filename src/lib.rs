@@ -300,6 +300,40 @@ impl Waves {
 }
 
 impl Candidate {
+    /// The same answer as [`Waves::answered`], read from this uncommitted
+    /// candidate, so a release can be authorized by the evidence it commits.
+    pub fn answered(
+        &self,
+        conversation: &[u8; 32],
+        peer: &[u8; 32],
+        receipt_digest: &[u8; 32],
+    ) -> bool {
+        self.waves.answered(conversation, peer, receipt_digest)
+    }
+
+    /// True only if the wave this candidate changed is linked to `conversation`
+    /// for exactly this member and `peer`, and holds the evidence that permits
+    /// establishing it: the sender's accepted reservations, or the recipient's
+    /// own settled Answer. Nothing else permits first content to be released.
+    pub fn releases(&self, conversation: &[u8; 32], peer: &[u8; 32]) -> bool {
+        let journal = &self.waves.journal;
+        let entry = &journal.entries[self.changed];
+        let (own, role) = if entry.sender.owner == journal.member {
+            (&entry.sender, 0)
+        } else {
+            (&entry.recipient, 1)
+        };
+        entry.conversation.as_ref() == Some(conversation)
+            && own.owner == journal.member
+            && own.peer == *peer
+            && match role {
+                0 => entry.state == State::ReservationsAccepted,
+                _ => entry.outcomes[1]
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.kind == WaveOutcome::Answer),
+            }
+    }
+
     /// Link the released conversation to this wave. Only after the reservations
     /// were accepted; a wave links one conversation and a conversation one wave.
     pub fn link_conversation(mut self, conversation: [u8; 32]) -> Result<Candidate> {
