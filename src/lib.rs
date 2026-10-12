@@ -61,6 +61,10 @@ struct Entry {
     state: State,
     #[serde(default)]
     outcomes: [Option<RecordedOutcome>; 2],
+    /// The conversation this wave released, linked in the same checkpoint that
+    /// creates (sender) or joins (recipient) it. Absent until release.
+    #[serde(default)]
+    conversation: Option<[u8; 32]>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +126,28 @@ impl Waves {
         })
     }
 
+    /// True only if the wave linked to `conversation` holds a settled Answer
+    /// outcome with exactly `receipt_digest`, for this member and `peer`.
+    pub fn answered(
+        &self,
+        conversation: &[u8; 32],
+        peer: &[u8; 32],
+        receipt_digest: &[u8; 32],
+    ) -> bool {
+        self.journal.entries.iter().any(|entry| {
+            let own = if entry.sender.owner == self.journal.member {
+                &entry.sender
+            } else {
+                &entry.recipient
+            };
+            entry.conversation.as_ref() == Some(conversation)
+                && own.owner == self.journal.member
+                && own.peer == *peer
+                && entry.outcomes.iter().flatten().any(|outcome| {
+                    outcome.kind == WaveOutcome::Answer && outcome.receipt_digest == *receipt_digest
+                })
+        })
+    }
     pub fn reservations(&self) -> Vec<ReservationView> {
         self.journal
             .entries
@@ -177,6 +203,7 @@ impl Waves {
             recipient,
             state: State::Prepared,
             outcomes: [None, None],
+            conversation: None,
         });
         waves.journal.observed_at = now;
         Ok(Candidate { waves, changed })
@@ -273,6 +300,29 @@ impl Waves {
 }
 
 impl Candidate {
+    /// Link the released conversation to this wave. Only after the reservations
+    /// were accepted; a wave links one conversation and a conversation one wave.
+    pub fn link_conversation(mut self, conversation: [u8; 32]) -> Result<Candidate> {
+        if conversation == [0; 32] {
+            return Err(Error::Scope);
+        }
+        if self
+            .waves
+            .journal
+            .entries
+            .iter()
+            .any(|entry| entry.conversation == Some(conversation))
+        {
+            return Err(Error::Replay);
+        }
+        let entry = &mut self.waves.journal.entries[self.changed];
+        if entry.state == State::Prepared || entry.conversation.is_some() {
+            return Err(Error::State);
+        }
+        entry.conversation = Some(conversation);
+        Ok(self)
+    }
+
     /// Atomically checkpoint evidence progress; no message output exists.
     /// Unknown writes must reopen the same Store, not regenerate an offer.
     pub async fn commit<B: Backend>(

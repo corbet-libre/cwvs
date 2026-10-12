@@ -273,3 +273,32 @@ fn staged_journal_shares_one_transaction_with_a_companion_owner() {
         assert_eq!(next, Err(Error::Replay));
     });
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_conversation_is_never_linked_before_the_reservations_are_accepted() {
+    block_on(async {
+        let prf = ckmg::passkey::PrfOutput::from_bytes(&[13; 32]).unwrap();
+        let cipher = ckmg::passkey::store_cipher(&prf, "alpha").unwrap();
+        let store = Store::create(Memory::new(), &cipher, "alpha")
+            .await
+            .unwrap();
+        let (s, r) = contexts();
+        let candidate = || {
+            Waves::load("alpha", s.owner, &store)
+                .unwrap()
+                .prepare_offer(s.clone(), r.clone(), &mut Time(110))
+                .unwrap()
+        };
+        assert_eq!(
+            candidate().link_conversation([0; 32]).err(),
+            Some(cwvs::Error::Scope)
+        );
+        assert_eq!(
+            candidate().link_conversation([5; 32]).err(),
+            Some(cwvs::Error::State)
+        );
+        let waves = Waves::load("alpha", s.owner, &store).unwrap();
+        assert!(!waves.answered(&[5; 32], &r.owner, &[6; 32]));
+    });
+}
