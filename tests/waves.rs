@@ -331,18 +331,34 @@ fn a_claimed_answer_needs_accepted_reservations_and_the_recipients_own_device() 
             sender.revert_claim(&s.nonce, &mut time).err(),
             Some(Error::State)
         );
-        // The recipient's device cannot claim before the reservations are accepted.
-        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        // The recipient's device (its own Store) cannot claim before the
+        // reservations are accepted.
+        let mut other = Store::create(Memory::new(), &cipher, "alpha")
+            .await
+            .unwrap();
+        Waves::load("alpha", r.owner, &other)
+            .unwrap()
+            .prepare_offer(s.clone(), r.clone(), &mut time)
+            .unwrap()
+            .commit(&mut other, [31; 32], &mut time)
+            .await
+            .unwrap();
+        let recipient = Waves::load("alpha", r.owner, &other).unwrap();
         assert_eq!(
             recipient.claim_answer(&s.nonce, [6; 32], &mut time).err(),
             Some(Error::State)
         );
-        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        let recipient = Waves::load("alpha", r.owner, &other).unwrap();
         assert_eq!(
             recipient.claim_answer(&[99; 32], [6; 32], &mut time).err(),
             Some(Error::State)
         );
-        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        let recipient = Waves::load("alpha", r.owner, &other).unwrap();
         assert!(!recipient.claimed(&[5; 32], &s.owner, &[6; 32]));
+        let recipient = Waves::load("alpha", r.owner, &other).unwrap();
+        assert_eq!(
+            recipient.revert_claim(&s.nonce, &mut time).err(),
+            Some(Error::State)
+        );
     });
 }
