@@ -34,6 +34,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum State {
     Prepared,
     ReservationsAccepted,
+    /// The recipient answered on this device: the conversation may open at once
+    /// while the Answer proof is still being produced. Own action only; the
+    /// settled Answer upgrades it, a failed or uncertain proof reverts it.
+    Claimed,
     OutcomeRecorded,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -65,6 +69,10 @@ struct Entry {
     /// creates (sender) or joins (recipient) it. Absent until release.
     #[serde(default)]
     conversation: Option<[u8; 32]>,
+    /// Receipt digest of the Answer this device claimed while its proof is
+    /// pending; present exactly in `State::Claimed`.
+    #[serde(default)]
+    claim: Option<[u8; 32]>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +156,23 @@ impl Waves {
                 })
         })
     }
+    /// True only if the wave linked to `conversation` holds this member's claimed
+    /// (proof pending) Answer with exactly `receipt_digest`, for `peer`.
+    pub fn claimed(
+        &self,
+        conversation: &[u8; 32],
+        peer: &[u8; 32],
+        receipt_digest: &[u8; 32],
+    ) -> bool {
+        self.journal.entries.iter().any(|entry| {
+            entry.state == State::Claimed
+                && entry.conversation.as_ref() == Some(conversation)
+                && entry.recipient.owner == self.journal.member
+                && entry.recipient.peer == *peer
+                && entry.claim.as_ref() == Some(receipt_digest)
+        })
+    }
+
     pub fn reservations(&self) -> Vec<ReservationView> {
         self.journal
             .entries
@@ -204,6 +229,7 @@ impl Waves {
             state: State::Prepared,
             outcomes: [None, None],
             conversation: None,
+            claim: None,
         });
         waves.journal.observed_at = now;
         Ok(Candidate { waves, changed })
@@ -237,6 +263,105 @@ impl Waves {
             return Err(Error::Replay);
         }
         entry.state = State::ReservationsAccepted;
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+
+    /// The recipient claims its own Answer before the proof exists. The receipt
+    /// digest comes from the sender's reservation receipt; nothing is settled.
+    /// Only the recipient's own device, only once, only while the offer is live.
+    pub fn claim_answer(
+        self,
+        nonce: &[u8; 32],
+        receipt_digest: [u8; 32],
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Candidate> {
+        let mut waves = self;
+        let changed = waves
+            .journal
+            .entries
+            .iter()
+            .position(|entry| &entry.sender.nonce == nonce)
+            .ok_or(Error::State)?;
+        let member = waves.journal.member;
+        let entry = &mut waves.journal.entries[changed];
+        if entry.recipient.owner != member || receipt_digest == [0; 32] {
+            return Err(Error::Scope);
+        }
+        if entry.state != State::ReservationsAccepted {
+            return Err(Error::State);
+        }
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        active(&entry.sender, now, waves.journal.observed_at)?;
+        entry.state = State::Claimed;
+        entry.claim = Some(receipt_digest);
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+
+    /// A claimed Answer whose proof failed or stayed uncertain returns to the
+    /// accepted-reservations state. The conversation the member opened stays
+    /// theirs; only the evidence claim is withdrawn so it can be reconciled.
+    pub fn revert_claim(self, nonce: &[u8; 32], clock: &mut impl ckmg::Clock) -> Result<Candidate> {
+        let mut waves = self;
+        let changed = waves
+            .journal
+            .entries
+            .iter()
+            .position(|entry| &entry.sender.nonce == nonce)
+            .ok_or(Error::State)?;
+        let entry = &mut waves.journal.entries[changed];
+        if entry.state != State::Claimed {
+            return Err(Error::State);
+        }
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        if now < waves.journal.observed_at {
+            return Err(Error::Clock);
+        }
+        entry.state = State::ReservationsAccepted;
+        entry.claim = None;
+        waves.journal.observed_at = now;
+        Ok(Candidate { waves, changed })
+    }
+
+    /// The sender records the recipient's settled Answer after verifying its
+    /// proof. Only for a wave this member sent, already released into a linked
+    /// conversation, and only the recipient's exact transcript.
+    pub fn record_peer_answer(
+        self,
+        proof: VerifiedWaveOutcome,
+        clock: &mut impl ckmg::Clock,
+    ) -> Result<Candidate> {
+        let mut waves = self;
+        let context = proof.context();
+        let changed = waves
+            .journal
+            .entries
+            .iter()
+            .position(|entry| entry.sender.nonce == context.nonce)
+            .ok_or(Error::State)?;
+        let member = waves.journal.member;
+        let entry = &mut waves.journal.entries[changed];
+        if entry.sender.owner != member || context.role != 1 || *context != entry.recipient {
+            return Err(Error::Transcript);
+        }
+        if proof.outcome() != WaveOutcome::Answer
+            || entry.state != State::ReservationsAccepted
+            || entry.conversation.is_none()
+            || entry.outcomes.iter().any(Option::is_some)
+        {
+            return Err(Error::State);
+        }
+        let outcome = RecordedOutcome {
+            kind: WaveOutcome::Answer,
+            role: 1,
+            receipt_digest: *proof.receipt_digest(),
+        };
+        validate_outcome(&outcome)?;
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        outcome_time(&entry.sender, &outcome, now, waves.journal.observed_at)?;
+        entry.outcomes[1] = Some(outcome);
+        entry.state = State::OutcomeRecorded;
         waves.journal.observed_at = now;
         Ok(Candidate { waves, changed })
     }
@@ -280,9 +405,20 @@ impl Waves {
             return Err(Error::State);
         }
         if proof.outcome() == WaveOutcome::Answer
-            && (entry.state != State::ReservationsAccepted || context.owner != waves.journal.member)
+            && (!matches!(entry.state, State::ReservationsAccepted | State::Claimed)
+                || context.owner != waves.journal.member)
         {
             return Err(Error::State);
+        }
+        if entry.state == State::Claimed {
+            // A claimed Answer can only be settled by exactly the claimed Answer.
+            if proof.outcome() != WaveOutcome::Answer {
+                return Err(Error::State);
+            }
+            if entry.claim != Some(*proof.receipt_digest()) {
+                return Err(Error::Transcript);
+            }
+            entry.claim = None;
         }
         let outcome = RecordedOutcome {
             kind: proof.outcome(),
@@ -311,6 +447,16 @@ impl Candidate {
         self.waves.answered(conversation, peer, receipt_digest)
     }
 
+    /// The same answer as [`Waves::claimed`], read from this candidate.
+    pub fn claimed(
+        &self,
+        conversation: &[u8; 32],
+        peer: &[u8; 32],
+        receipt_digest: &[u8; 32],
+    ) -> bool {
+        self.waves.claimed(conversation, peer, receipt_digest)
+    }
+
     /// True only if the wave this candidate changed is linked to `conversation`
     /// for exactly this member and `peer`, and holds the evidence that permits
     /// establishing it: the sender's accepted reservations, or the recipient's
@@ -328,9 +474,12 @@ impl Candidate {
             && own.peer == *peer
             && match role {
                 0 => entry.state == State::ReservationsAccepted,
-                _ => entry.outcomes[1]
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.kind == WaveOutcome::Answer),
+                _ => {
+                    entry.state == State::Claimed
+                        || entry.outcomes[1]
+                            .as_ref()
+                            .is_some_and(|outcome| outcome.kind == WaveOutcome::Answer)
+                }
             }
     }
 
@@ -394,6 +543,11 @@ impl Candidate {
         if entry.state == State::OutcomeRecorded {
             for outcome in entry.outcomes.iter().flatten() {
                 outcome_time(&entry.sender, outcome, now, waves.journal.observed_at)?;
+            }
+        } else if entry.state == State::Claimed || entry.claim.is_some() {
+            // Claiming checked the live offer; staging only keeps the clock monotone.
+            if now < waves.journal.observed_at {
+                return Err(Error::Clock);
             }
         } else {
             active(&entry.sender, now, waves.journal.observed_at)?;
@@ -502,6 +656,12 @@ fn validate(journal: &Journal) -> Result<()> {
         if journal.observed_at < entry.sender.opened_at {
             return Err(Error::Encoding);
         }
+        if (entry.state == State::Claimed) != entry.claim.is_some()
+            || (entry.state == State::Claimed
+                && (entry.recipient.owner != journal.member || entry.claim == Some([0; 32])))
+        {
+            return Err(Error::Encoding);
+        }
         let outcomes: Vec<_> = entry.outcomes.iter().flatten().collect();
         if outcomes.is_empty() == (entry.state == State::OutcomeRecorded)
             || (outcomes.len() > 1 && outcomes.iter().any(|o| o.kind == WaveOutcome::Answer))
@@ -519,7 +679,10 @@ fn validate(journal: &Journal) -> Result<()> {
                 } else {
                     entry.recipient.owner
                 };
-                if outcome.kind == WaveOutcome::Answer && owner != journal.member {
+                let peer_answer = role == 1
+                    && entry.sender.owner == journal.member
+                    && entry.conversation.is_some();
+                if outcome.kind == WaveOutcome::Answer && owner != journal.member && !peer_answer {
                     return Err(Error::Scope);
                 }
                 outcome_time(

@@ -302,3 +302,47 @@ fn a_conversation_is_never_linked_before_the_reservations_are_accepted() {
         assert!(!waves.answered(&[5; 32], &r.owner, &[6; 32]));
     });
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_claimed_answer_needs_accepted_reservations_and_the_recipients_own_device() {
+    block_on(async {
+        let prf = ckmg::passkey::PrfOutput::from_bytes(&[14; 32]).unwrap();
+        let cipher = ckmg::passkey::store_cipher(&prf, "alpha").unwrap();
+        let mut store = Store::create(Memory::new(), &cipher, "alpha")
+            .await
+            .unwrap();
+        let (s, r) = contexts();
+        let mut time = Time(110);
+        // The sender's device is not the recipient: nothing to claim.
+        let sender = Waves::load("alpha", s.owner, &store)
+            .unwrap()
+            .prepare_offer(s.clone(), r.clone(), &mut time)
+            .unwrap()
+            .commit(&mut store, [30; 32], &mut time)
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.claim_answer(&s.nonce, [6; 32], &mut time).err(),
+            Some(Error::Scope)
+        );
+        let sender = Waves::load("alpha", s.owner, &store).unwrap();
+        assert_eq!(
+            sender.revert_claim(&s.nonce, &mut time).err(),
+            Some(Error::State)
+        );
+        // The recipient's device cannot claim before the reservations are accepted.
+        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        assert_eq!(
+            recipient.claim_answer(&s.nonce, [6; 32], &mut time).err(),
+            Some(Error::State)
+        );
+        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        assert_eq!(
+            recipient.claim_answer(&[99; 32], [6; 32], &mut time).err(),
+            Some(Error::State)
+        );
+        let recipient = Waves::load("alpha", r.owner, &store).unwrap();
+        assert!(!recipient.claimed(&[5; 32], &s.owner, &[6; 32]));
+    });
+}
