@@ -5,6 +5,9 @@
 //! not grant content release or update Contacts: those still require the shared
 //! Wallet/Contacts/Threads/Delivery checkpoint. ReservationsAccepted is not Answer.
 pub use cwlt::wave::{VerifiedWaveOutcome, VerifiedWaveReservation, WaveContext, WaveOutcome};
+
+/// P5: online-only Wave state machine + symmetric accounting as pure logic.
+pub mod state_model;
 use cwst::{Change, Store, backend::Backend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
