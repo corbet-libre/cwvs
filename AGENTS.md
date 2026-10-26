@@ -1,16 +1,38 @@
-# Agent instructions
+# cwvs agent notes
 
-Follow README Scope and CONTRACT. Waves owns first-contact transcript/release and
-outcome coordination, not a ledger, proof verifier, primitive or identity binding.
-Consume real owner capabilities; missing actual dual reservations refuse. The
-MVP and alpha include punishment and the public record (decisions of 2026-10-02, 2026-10-11). Never reset deadlines or reinterpret a Delivery ACK as an Answer.
+Work in a lane (`~/agents/scratch/lane-new <lane>`); never edit `~/agents/scratch/ws`.
+Run commands from the lane root (`<lane>/ws`); `<lane>` below is your lane name.
 
-No local Cargo, including fmt/metadata. Public CI: strict stable checks,
-actual native/Wasm vectors, dependency policy,100% reachable lines and branches.
-Expensive scale/churn uses the designated scheduler. First-party dependencies use
-branch main with exactly one revision in the CI-refreshed reproducible lock.
-Commit explicit paths and plain-English changes; pull --rebase before main push.
-No force push, secrets, registry publication, paid operations or AI attribution.
-LGPL-3.0-only WITH LGPL-3.0-linking-exception. No GPL/AGPL-only dependencies.
+Build and test (quote the verdict line, never infer from a pipe):
+- `~/agents/scratch/cbuild <lane> test -p cwvs` — native vectors, green: `6 passed; 0 failed`, exit 0
+- `~/agents/scratch/cbuild <lane> clippy -p cwvs --all-targets -- -D warnings` — must be clean
+- `~/agents/scratch/cbuild <lane> fmt -p cwvs -- --check` — must be clean
+- Full gate (wasm `--test waves`, nightly coverage) runs in CI only: `.ci/verify.sh`.
 
-Current working rules (2026-10-12): the live line is branch v01 and CI is Crow through `ci-job` (never GitHub Actions); first-party dependencies follow v01. Punishment and the public record belong to the MVP and the alpha (decisions of 2026-10-02 and 2026-10-11); they gate release as the Waves proposal defines.
+Land: `cargo fmt` in touched repos, rebase on main (never force-push),
+`cbuild <lane> xtask land --dry`, then `xtask land`.
+
+Invariants (rule -> enforcing test in `tests/waves.rs` unless noted):
+- Delivery ACK is never Answer; only `WaveOutcome::Answer` + receipt releases
+  -> types only, no dedicated test yet (`src/lib.rs::answered/claimed/releases`)
+- No deadline resets; expiry never renews the offer
+  -> `offers_checkpoint_exact_deadlines_without_releasing_content`
+- Dual real `VerifiedWaveReservation` capabilities; the 13-field transcript must match
+  -> `counterpart_splicing_and_changed_deadlines_are_refused`
+- No replay: nonce/challenge reuse refused
+  -> `offers_checkpoint_exact_deadlines_without_releasing_content`
+- No release before `ReservationsAccepted`; drops publish nothing
+  -> `a_conversation_is_never_linked_before_the_reservations_are_accepted`
+- Claim needs accepted reservations on the recipient's own device, once, while live
+  -> `a_claimed_answer_needs_accepted_reservations_and_the_recipients_own_device`
+- Monotone clock; rollback refused
+  -> `counterpart_splicing_and_changed_deadlines_are_refused`
+- Proof authenticity is types + `forbid(unsafe_code)` + clippy; only Wallet
+  private-ctor capabilities are accepted (`src/lib.rs::accept_reservations`)
+- Punishment/public-record owner integration is still missing and gates release (`README.md`)
+
+Pointers: `src/lib.rs` (only source file), `tests/waves.rs` (only test file),
+`docs/CONTRACT.md`, `.ci/verify.sh`.
+Commits: explicit paths, imperative, author per `~/agents/AGENT.md`; no AI trailers.
+First-party deps follow `main` with one locked revision; LGPL-3.0-only WITH
+linking exception, no GPL/AGPL-only deps; no registry publication.
