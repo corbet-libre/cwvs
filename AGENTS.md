@@ -7,12 +7,12 @@ Build and test (quote the verdict line, never infer from a pipe):
 - `~/agents/scratch/cbuild <lane> test -p cwvs` — native vectors, green: `6 passed; 0 failed`, exit 0
 - `~/agents/scratch/cbuild <lane> clippy -p cwvs --all-targets -- -D warnings` — must be clean
 - `~/agents/scratch/cbuild <lane> fmt -p cwvs -- --check` — must be clean
-- Full gate (wasm `--test waves`, nightly coverage) runs in CI only: `.ci/verify.sh`.
+- Full gate (wasm `--test it`, nightly coverage) runs in CI only: `.ci/verify.sh`.
 
 Land: `cargo fmt` in touched repos, rebase on main (never force-push),
 `cbuild <lane> xtask land --dry`, then `xtask land`.
 
-Invariants (rule -> enforcing test in `tests/waves.rs` unless noted):
+Invariants (rule -> enforcing test in `tests/it/waves.rs` unless noted):
 - Delivery ACK is never Answer; only `WaveOutcome::Answer` + receipt releases
   -> types only, no dedicated test yet (`src/lib.rs::answered/claimed/releases`)
 - No deadline resets; expiry never renews the offer
@@ -31,7 +31,7 @@ Invariants (rule -> enforcing test in `tests/waves.rs` unless noted):
   private-ctor capabilities are accepted (`src/lib.rs::accept_reservations`)
 - Punishment/public-record owner integration is still missing and gates release (`README.md`)
 
-Pointers: `src/lib.rs` (only source file), `tests/waves.rs` (only test file),
+Pointers: `src/lib.rs` (only source file), `tests/it/` (both test modules),
 `docs/CONTRACT.md`, `.ci/verify.sh`.
 Commits: explicit paths, imperative, author per `~/agents/AGENT.md`; no AI trailers.
 First-party deps follow `main` with one locked revision; LGPL-3.0-only WITH

@@ -92,7 +92,7 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: '60'
         run: |
           export CHROMEDRIVER="$(command -v chromedriver)"
-          cargo test --locked --target wasm32-unknown-unknown --test waves
+          cargo test --locked --target wasm32-unknown-unknown --test it
 
   dependency-policy:
     needs: resolve
