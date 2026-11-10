@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 description = "First-contact release and outcome coordination"
-repository = "https://git.corbet.ch/corbet-foss/cwvs.git"
+repository = "https://git.corbet.ch/corbet-libre/cwvs.git"
 publish = false
 
 [dependencies]
 ckmg = { git = "https://git.corbet.ch/corbet-libre/ckmg.git", branch = "main" }
-cwst = { git = "https://git.corbet.ch/corbet-foss/cwst.git", branch = "main" }
-cwlt = { git = "https://git.corbet.ch/corbet-foss/cwlt.git", branch = "main", features = ["schema"] }
+cwst = { git = "https://git.corbet.ch/corbet-libre/cwst.git", branch = "main" }
+cwlt = { git = "https://git.corbet.ch/corbet-libre/cwlt.git", branch = "main", features = ["schema"] }
 ctcs = { git = "https://git.corbet.ch/corbet-libre/ctcs.git", branch = "main" }
 cthr = { git = "https://git.corbet.ch/corbet-libre/cthr.git", branch = "main" }
 cdlv = { git = "https://git.corbet.ch/corbet-libre/cdlv.git", branch = "main" }
