@@ -237,7 +237,7 @@ impl Wave {
 
 /// Standing-policy parameters. Weights and periods are parameters, never
 /// researched ratings: communities tune them within platform bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Policy {
     /// `+a`: credit each side receives for an Answered Wave.
     pub answer_credit: u64,
